@@ -581,8 +581,13 @@ class FleetCouponAndEmailTests(TestCase):
         )
         team_plan = SubscriptionPlan.objects.get(product_id="rr_team_5_monthly")
 
+        buyer = User.objects.create_user(
+            email="freebuyer@example.com",
+            password="BuyerPass123!",
+            user_type=UserType.MAIN_USER,
+        )
         result = create_web_checkout_session(
-            user=self.user,
+            user=buyer,
             plan=team_plan,
             coupon=coupon,
         )
