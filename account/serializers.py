@@ -249,7 +249,7 @@ class ForgetPasswordSerializer(serializers.Serializer):
             ),
             otp_code=self.generate_otp()
         )
-        # send otp email here
+        EmailOTPSend(otp_object)
         return otp_object
 
 class ResetPasswordSerializer(serializers.Serializer):

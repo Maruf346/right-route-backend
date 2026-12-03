@@ -412,6 +412,8 @@ def create_web_checkout_session(
     }
     if coupon and coupon.stripe_coupon_id:
         session_kwargs["discounts"] = [{"coupon": coupon.stripe_coupon_id}]
+    if final_price <= Decimal("0.00"):
+        session_kwargs["payment_method_collection"] = "if_required"
 
     session = client.checkout.Session.create(**session_kwargs)
     if redemption:

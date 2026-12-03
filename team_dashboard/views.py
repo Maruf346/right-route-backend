@@ -99,6 +99,7 @@ logger = logging.getLogger(__name__)
     },
 )
 class TeamLoginView(APIView):
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):
@@ -137,6 +138,7 @@ class TeamLoginView(APIView):
     },
 )
 class TeamVerifyOTPView(APIView):
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):
@@ -190,6 +192,7 @@ class TeamVerifyOTPView(APIView):
     },
 )
 class TeamResendOTPView(APIView):
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def post(self, request):

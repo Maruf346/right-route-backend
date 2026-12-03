@@ -125,6 +125,7 @@ class DeviceInfoView(APIView):
 )
 class ContinueAPIView(OwnAPIView):
     serializer_class = ContinueSerializer
+    authentication_classes = []
     permission_classes = []
 
     def generate_otp(self):
@@ -180,6 +181,7 @@ class ContinueAPIView(OwnAPIView):
 )
 class CreatePasswordAPIView(OwnAPIView):
     serializer_class = CreatePasswordSerializer
+    authentication_classes = []
     permission_classes = []
 
     def success_response(self, serializer):
@@ -200,6 +202,7 @@ class CreatePasswordAPIView(OwnAPIView):
 )
 class LoginAPIView(OwnAPIView):
     serializer_class = LoginSerializer
+    authentication_classes = []
     permission_classes = []
 
     def success_response(self, serializer):
@@ -227,6 +230,7 @@ class LoginAPIView(OwnAPIView):
     description="Verify OTP",
 )
 class VerifyOTPAPIView(APIView):
+    authentication_classes = []
     permission_classes = []
 
     def post(self, request, *args, **kwargs) -> Response:
@@ -278,6 +282,7 @@ class VerifyOTPAPIView(APIView):
 )
 class ResendOTPAPIView(OwnAPIView):
     serializer_class = ResendOTPSerializer
+    authentication_classes = []
     permission_classes = []
 
     def success_response(self, serializer):
@@ -295,6 +300,9 @@ class ResendOTPAPIView(OwnAPIView):
 )
 #Direct OTP based login
 class DirectLoginOTPSendView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
     def post(self, request, *args, **kwargs) -> Response:
         try:
             data = request.data.copy()
@@ -328,6 +336,9 @@ class DirectLoginOTPSendView(APIView):
     description="Direct Login OTP Verify",
 )
 class DirectLoginOTPVerifyView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
     def post(self, request, *args, **kwargs) -> Response:
         try:
             data = request.data.copy()
@@ -371,6 +382,7 @@ class DirectLoginOTPVerifyView(APIView):
 )
 class ForgetPasswordView(OwnAPIView):
     serializer_class = ForgetPasswordSerializer
+    authentication_classes = []
     permission_classes = []
 
     def success_response(self, serializer):
@@ -392,6 +404,7 @@ class ForgetPasswordView(OwnAPIView):
 )
 class ResetPasswordView(OwnAPIView):
     serializer_class = ResetPasswordSerializer
+    authentication_classes = []
     permission_classes = []
 
     def success_response(self, serializer):

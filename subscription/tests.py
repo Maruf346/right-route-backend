@@ -552,3 +552,42 @@ class FleetCouponAndEmailTests(TestCase):
         process_stripe_webhook_event(b"{}", "sig_header")
         fleet.refresh_from_db()
         self.assertEqual(fleet.status, UserSubscriptionStatus.FAILED)
+
+    @override_settings(
+        STRIPE_SECRET_KEY="rk_live_" + "unit_test_key",
+        STRIPE_WEBHOOK_SECRET="whsec_" + "unit_test_secret",
+    )
+    @patch("subscription.services.stripe_service.get_stripe_client")
+    def test_hundred_percent_coupon_sets_payment_method_collection_if_required(self, mock_get_client):
+        from subscription.models import DiscountCoupon
+        from subscription.services.stripe_service import create_web_checkout_session
+
+        mock_client = MagicMock()
+        mock_client.Customer.list.return_value = MagicMock(data=[MagicMock(id="cus_free")])
+        mock_client.Coupon.create.return_value = MagicMock(id="coup_free100")
+        mock_client.PromotionCode.create.return_value = MagicMock(id="promo_free100")
+        mock_client.checkout.Session.create.return_value = MagicMock(
+            id="cs_free100",
+            url="https://checkout.stripe.com/c/pay/cs_free100",
+        )
+        mock_get_client.return_value = mock_client
+
+        coupon = DiscountCoupon.objects.create(
+            code="FREE100TEST",
+            discount_type="PERCENTAGE",
+            discount_value="100.00",
+            applicable_plan_type="ALL",
+            is_active=True,
+        )
+        team_plan = SubscriptionPlan.objects.get(product_id="rr_team_5_monthly")
+
+        result = create_web_checkout_session(
+            user=self.user,
+            plan=team_plan,
+            coupon=coupon,
+        )
+
+        self.assertEqual(result["mode"], "stripe")
+        self.assertEqual(str(result["final_price"]), "0.00")
+        session_kwargs = mock_client.checkout.Session.create.call_args.kwargs
+        self.assertEqual(session_kwargs.get("payment_method_collection"), "if_required")

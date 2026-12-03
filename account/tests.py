@@ -58,3 +58,42 @@ class ContinueLoginFlowTests(TestCase):
         self.assertFalse(res.data["is_registered"])
         self.assertEqual(res.data["next_step"], "CREATE_PASSWORD")
         mock_send.assert_not_called()
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class PublicOtpFlowTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            email="otpuser@example.com",
+            password="DriverPass123!",
+            user_type=UserType.MAIN_USER,
+        )
+        self.user.is_email_verified = True
+        self.user.save(update_fields=["is_email_verified"])
+
+    @patch("account.serializers.EmailOTPSend")
+    def test_direct_login_otp_send_ignores_expired_bearer_header(self, mock_send):
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer expired.invalid.jwt")
+        res = self.client.post(
+            "/api/v1/auth/direct-login/otp-send/",
+            {"email": "otpuser@example.com"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data["success"])
+        mock_send.assert_called_once()
+
+    @patch("account.serializers.EmailOTPSend")
+    def test_forget_password_sends_reset_otp_email(self, mock_send):
+        self.client.credentials(HTTP_AUTHORIZATION="Bearer expired.invalid.jwt")
+        res = self.client.post(
+            "/api/v1/auth/forget-password/",
+            {"email": "otpuser@example.com"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data["success"])
+        mock_send.assert_called_once()
+        otp_obj = mock_send.call_args.args[0]
+        self.assertEqual(otp_obj.email, "otpuser@example.com")
