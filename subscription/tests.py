@@ -1,6 +1,7 @@
 import base64
 import json
 from datetime import timedelta
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 from django.test import TestCase, override_settings
@@ -575,7 +576,7 @@ class FleetCouponAndEmailTests(TestCase):
         coupon = DiscountCoupon.objects.create(
             code="FREE100TEST",
             discount_type="PERCENTAGE",
-            discount_value="100.00",
+            discount_value=Decimal("100.00"),
             applicable_plan_type="ALL",
             is_active=True,
         )

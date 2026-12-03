@@ -227,11 +227,12 @@ class DiscountCoupon(BaseModel):
 
     def compute_discount(self, base_price):
         base = Decimal(str(base_price or "0.00"))
+        raw_val = Decimal(str(self.discount_value or "0"))
         if self.discount_type == CouponDiscountType.PERCENTAGE:
-            pct = min(max(self.discount_value, Decimal("0")), Decimal("100"))
+            pct = min(max(raw_val, Decimal("0")), Decimal("100"))
             discount = (base * pct / Decimal("100")).quantize(Decimal("0.01"))
         else:
-            discount = min(max(self.discount_value, Decimal("0")), base).quantize(Decimal("0.01"))
+            discount = min(max(raw_val, Decimal("0")), base).quantize(Decimal("0.01"))
         final_price = max(base - discount, Decimal("0.00")).quantize(Decimal("0.01"))
         return discount, final_price
 
