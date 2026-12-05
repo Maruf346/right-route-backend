@@ -221,9 +221,9 @@ class DiscountCoupon(BaseModel):
 
     def get_discount_amount_label(self):
         if self.discount_type == CouponDiscountType.PERCENTAGE:
-            val = self.discount_value.normalize()
+            val = format(Decimal(str(self.discount_value)).normalize(), "f")
             return f"{val}% off"
-        return f"${self.discount_value:,.2f} off"
+        return f"${Decimal(str(self.discount_value)):,.2f} off"
 
     def compute_discount(self, base_price):
         base = Decimal(str(base_price or "0.00"))
