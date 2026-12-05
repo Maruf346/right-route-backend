@@ -1561,32 +1561,55 @@ class TeamPlanView(APIView):
             return Response({"detail": "No active team found."}, status=status.HTTP_404_NOT_FOUND)
 
         from account.models import TeamMember
+        from core.constants import UserSubscriptionStatus
         from subscription.models import FleetAccount, UserSubscription
+        from subscription.services.validators import SubscriptionValidator, TeamMemberValidator
 
-        sub = UserSubscription.objects.select_related("plan").filter(user=team.owner).order_by("-created_at").first()
+        owner_subs = (
+            UserSubscription.objects.select_related("plan")
+            .filter(user=team.owner)
+            .order_by("-created_at")
+        )
+        active_sub = SubscriptionValidator.has_valid_subscription(owner_subs).first()
+        sub = active_sub or owner_subs.first()
         fleet = FleetAccount.objects.filter(user=team.owner).first()
 
-        plan_name = "Team Plan"
-        billing_freq = "Monthly"
+        plan_name = "No active plan"
+        billing_freq = None
         renewal_date = None
+        is_plan_active = False
 
         if fleet:
             plan_name = f"Fleet ({fleet.driver_allowance} Drivers)"
             billing_freq = (fleet.billing_type or "MONTHLY").title()
             if fleet.next_payment_date:
                 renewal_date = fleet.next_payment_date.strftime("%B %d, %Y")
-        elif sub:
-            if sub.plan:
-                plan_name = sub.plan.name
-                billing_freq = (sub.plan.billing_type or "MONTHLY").title()
+            is_plan_active = bool(
+                team.is_active
+                and fleet.status
+                in (
+                    UserSubscriptionStatus.ACTIVE,
+                    UserSubscriptionStatus.TRIAL,
+                    UserSubscriptionStatus.GRACE_PERIOD,
+                )
+            )
+        elif active_sub:
+            if active_sub.plan:
+                plan_name = active_sub.plan.name
+                billing_freq = (active_sub.plan.billing_type or "MONTHLY").title()
+            if active_sub.expires_at:
+                renewal_date = active_sub.expires_at.strftime("%B %d, %Y")
+            is_plan_active = bool(team.is_active)
+        elif sub and sub.plan:
+            plan_name = sub.plan.name
+            billing_freq = (sub.plan.billing_type or "MONTHLY").title()
             if sub.expires_at:
                 renewal_date = sub.expires_at.strftime("%B %d, %Y")
 
         members = TeamMember.objects.filter(team=team)
         enrolled_count = members.filter(status=True).count()
         registered_count = members.count()
-        from subscription.services.validators import TeamMemberValidator
-        max_users = TeamMemberValidator.sync_team_max_members(team)
+        max_users = TeamMemberValidator.sync_team_max_members(team, subscription=active_sub)
         slots_remaining = max(0, max_users - registered_count)
 
         data = {
@@ -1599,7 +1622,7 @@ class TeamPlanView(APIView):
             "total_enrolled_users": enrolled_count,
             "total_registered_users": registered_count,
             "slots_remaining": slots_remaining,
-            "is_active": team.is_active,
+            "is_active": is_plan_active,
         }
         return Response(data, status=status.HTTP_200_OK)
 
