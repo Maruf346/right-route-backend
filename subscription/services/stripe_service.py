@@ -6,7 +6,9 @@ import uuid
 import stripe
 from django.conf import settings
 from django.db import transaction
+from django.db.models import F, Q
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
 from account.emailsend import EmailSingleSubscriberWelcome
 from account.models import Team, User
@@ -46,6 +48,28 @@ def is_stripe_configured():
 def get_stripe_client():
     stripe.api_key = settings.STRIPE_SECRET_KEY
     return stripe
+
+
+def _stripe_obj_to_dict(obj) -> dict:
+    """Convert a stripe.StripeObject / Event into a plain Python dict safely."""
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+    return dict(obj)
+
+
+def _extract_stripe_id(val) -> str:
+    """Return string ID whether Stripe field is a string ID or expanded object/dict."""
+    if not val:
+        return ""
+    if isinstance(val, dict):
+        return str(val.get("id") or "")
+    if hasattr(val, "id"):
+        return str(val.id or "")
+    return str(val)
 
 
 def get_or_create_fleet_plan():
@@ -238,10 +262,57 @@ def activate_web_subscription_from_checkout(
     stripe_subscription_id: str = "",
     amount_paid: Decimal = None,
 ):
-    """Activate a web-purchased Individual/Team subscription and record coupon redemption."""
+    """Activate a web-purchased Individual/Team subscription idempotently and record coupon redemption."""
+    # Serialize concurrent webhook + return-URL confirm calls for the same buyer.
+    User.objects.select_for_update().filter(pk=user.pk).exists()
+
     now = timezone.now()
     duration_days = 365 if plan.billing_type == BillingType.YEARLY else 30
     expires_at = now + timedelta(days=duration_days)
+    stripe_subscription_id = _extract_stripe_id(stripe_subscription_id)
+    tx_id = stripe_subscription_id or stripe_session_id or f"web_{uuid.uuid4().hex[:16]}"
+
+    existing_sub = None
+    if stripe_subscription_id or stripe_session_id:
+        tx_filter = Q(latest_transaction_id=tx_id)
+        if stripe_subscription_id:
+            tx_filter |= Q(stripe_subscription_id=stripe_subscription_id)
+        if stripe_session_id:
+            tx_filter |= Q(latest_transaction_id=stripe_session_id)
+        existing_sub = (
+            UserSubscription.objects.select_related("plan", "team")
+            .filter(user=user)
+            .filter(tx_filter)
+            .order_by("-created_at")
+            .first()
+        )
+
+    team = None
+    if plan.plan_type == PlanType.TEAM:
+        team = getattr(user, "owned_team", None)
+        if not team:
+            prefix = (user.email or f"user-{user.id}").split("@")[0]
+            team, _ = Team.objects.get_or_create(
+                owner=user,
+                defaults={"name": f"{prefix}'s Team", "max_members": plan.team_limit or 0},
+            )
+        if plan.team_limit and (team.max_members != plan.team_limit or not team.is_active):
+            team.max_members = plan.team_limit
+            team.is_active = True
+            team.save(update_fields=["max_members", "is_active", "updated_at"])
+
+    if existing_sub and existing_sub.status == UserSubscriptionStatus.ACTIVE:
+        if team and existing_sub.team_id != team.id:
+            existing_sub.team = team
+            existing_sub.save(update_fields=["team", "updated_at"])
+        redemption_already_completed = bool(redemption and redemption.status == CouponRedemption.Status.COMPLETED)
+        if redemption and not redemption_already_completed:
+            redemption.subscription = existing_sub
+            redemption.status = CouponRedemption.Status.COMPLETED
+            redemption.save(update_fields=["subscription", "status", "updated_at"])
+            if coupon:
+                DiscountCoupon.objects.filter(pk=coupon.pk).update(times_redeemed=F("times_redeemed") + 1)
+        return existing_sub
 
     # Supersede existing active subscriptions
     UserSubscription.objects.filter(
@@ -257,23 +328,13 @@ def activate_web_subscription_from_checkout(
         auto_renew=False,
     )
 
-    team = None
-    if plan.plan_type == PlanType.TEAM:
-        team = getattr(user, "owned_team", None)
-        if not team:
-            prefix = (user.email or f"user-{user.id}").split("@")[0]
-            team, _ = Team.objects.get_or_create(
-                owner=user,
-                defaults={"name": f"{prefix}'s Team", "max_members": plan.team_limit or 0},
-            )
-        if plan.team_limit:
-            team.max_members = plan.team_limit
-            team.is_active = True
-            team.save(update_fields=["max_members", "is_active", "updated_at"])
-
     discount_period = coupon.get_discount_period_label() if coupon else "0"
     discount_amount_str = coupon.get_discount_amount_label() if coupon else "0"
-    tx_id = stripe_subscription_id or stripe_session_id or f"web_{uuid.uuid4().hex[:16]}"
+
+    if tx_id:
+        UserSubscription.objects.filter(latest_transaction_id=tx_id).exclude(
+            status=UserSubscriptionStatus.ACTIVE
+        ).update(latest_transaction_id=None)
 
     subscription = UserSubscription.objects.create(
         user=user,
@@ -310,13 +371,14 @@ def activate_web_subscription_from_checkout(
         },
     )
 
-    if redemption:
+    redemption_was_completed = bool(redemption and redemption.status == CouponRedemption.Status.COMPLETED)
+    if redemption and not redemption_was_completed:
         redemption.subscription = subscription
         redemption.status = CouponRedemption.Status.COMPLETED
         redemption.save(update_fields=["subscription", "status", "updated_at"])
 
-    if coupon:
-        DiscountCoupon.objects.filter(pk=coupon.pk).update(times_redeemed=coupon.times_redeemed + 1)
+    if coupon and not redemption_was_completed:
+        DiscountCoupon.objects.filter(pk=coupon.pk).update(times_redeemed=F("times_redeemed") + 1)
 
     if plan.plan_type == PlanType.INDIVIDUAL:
         try:
@@ -415,7 +477,15 @@ def create_web_checkout_session(
     if final_price <= Decimal("0.00"):
         session_kwargs["payment_method_collection"] = "if_required"
 
-    session = client.checkout.Session.create(**session_kwargs)
+    try:
+        session = client.checkout.Session.create(**session_kwargs)
+    except Exception as exc:
+        if redemption and redemption.status == CouponRedemption.Status.PENDING:
+            redemption.delete()
+        message = getattr(exc, "user_message", None) or str(exc)
+        logger.warning("Stripe checkout session creation failed for user %s: %s", user.email, message)
+        raise ValidationError({"detail": message})
+
     if redemption:
         redemption.stripe_checkout_session_id = session.id
         redemption.save(update_fields=["stripe_checkout_session_id", "updated_at"])
@@ -429,6 +499,68 @@ def create_web_checkout_session(
         "discount_amount": discount_amount,
         "final_price": final_price,
     }
+
+
+def _activate_from_checkout_session_dict(session_dict: dict):
+    """Resolve buyer/plan/coupon from a completed Stripe Checkout session payload and activate."""
+    metadata = _stripe_obj_to_dict(session_dict.get("metadata") or {})
+    session_id = session_dict.get("id", "")
+    user_id = metadata.get("user_id")
+    plan_id = metadata.get("plan_id")
+    coupon_id = metadata.get("coupon_id")
+    redemption_id = metadata.get("redemption_id")
+
+    redemption = CouponRedemption.objects.filter(id=redemption_id).first() if redemption_id else None
+    if not redemption and session_id:
+        redemption = CouponRedemption.objects.filter(stripe_checkout_session_id=session_id).first()
+
+    user = User.objects.filter(id=user_id).first() if user_id else (redemption.user if redemption else None)
+    plan = SubscriptionPlan.objects.filter(id=plan_id).first() if plan_id else (redemption.plan if redemption else None)
+    coupon = (
+        DiscountCoupon.objects.filter(id=coupon_id).first()
+        if coupon_id
+        else (redemption.coupon if redemption else None)
+    )
+
+    if not user or not plan:
+        return None
+
+    amount_total = session_dict.get("amount_total")
+    paid_dec = (Decimal(amount_total) / Decimal("100")) if amount_total is not None else None
+    return activate_web_subscription_from_checkout(
+        user=user,
+        plan=plan,
+        coupon=coupon,
+        redemption=redemption,
+        stripe_session_id=session_id,
+        stripe_subscription_id=_extract_stripe_id(session_dict.get("subscription")),
+        amount_paid=paid_dec,
+    )
+
+
+def confirm_web_checkout_session(session_id: str) -> UserSubscription:
+    """Verify a completed live Stripe Checkout session via Stripe API and activate idempotently."""
+    if not is_stripe_configured():
+        raise ValidationError({"detail": "Stripe is not configured with live/test keys."})
+
+    client = get_stripe_client()
+    try:
+        session_obj = client.checkout.Session.retrieve(session_id)
+    except Exception as exc:
+        message = getattr(exc, "user_message", None) or str(exc)
+        raise ValidationError({"session_id": f"Unable to verify checkout session: {message}"})
+
+    session_dict = _stripe_obj_to_dict(session_obj)
+    if session_dict.get("status") != "complete" or session_dict.get("payment_status") not in (
+        "paid",
+        "no_payment_required",
+    ):
+        raise ValidationError({"detail": "Checkout payment has not completed yet."})
+
+    subscription = _activate_from_checkout_session_dict(session_dict)
+    if not subscription:
+        raise ValidationError({"session_id": "Could not match checkout session to a RightRoute user and plan."})
+    return subscription
 
 
 def _extract_invoice_subscription_id(data_obj: dict) -> str:
@@ -451,16 +583,17 @@ def _extract_invoice_subscription_id(data_obj: dict) -> str:
     if sub_ref:
         return str(sub_ref)
 
-    lines = (data_obj.get("lines") or {}).get("data") or []
-    for line in lines:
-        line_sub = line.get("subscription")
-        if isinstance(line_sub, dict):
-            line_sub = line_sub.get("id")
+    lines = _stripe_obj_to_dict(data_obj.get("lines")).get("data") or []
+    for raw_line in lines:
+        line = _stripe_obj_to_dict(raw_line)
+        line_sub = _extract_stripe_id(line.get("subscription"))
         if line_sub:
-            return str(line_sub)
-        line_sub_details = (line.get("parent") or {}).get("subscription_item_details") or {}
+            return line_sub
+        line_sub_details = _stripe_obj_to_dict(
+            _stripe_obj_to_dict(line.get("parent")).get("subscription_item_details")
+        )
         if line_sub_details.get("subscription"):
-            return str(line_sub_details["subscription"])
+            return _extract_stripe_id(line_sub_details["subscription"])
     return ""
 
 
@@ -472,33 +605,14 @@ def process_stripe_webhook_event(payload_bytes: bytes, sig_header: str):
     client = get_stripe_client()
     webhook_secret = settings.STRIPE_WEBHOOK_SECRET
     event = client.Webhook.construct_event(payload_bytes, sig_header, webhook_secret)
-    event_type = event.get("type")
-    data_obj = event.get("data", {}).get("object", {})
+    event_dict = _stripe_obj_to_dict(event)
+    event_type = event_dict.get("type")
+    data_obj = _stripe_obj_to_dict((event_dict.get("data") or {}).get("object") or {})
 
     if event_type == "checkout.session.completed":
-        metadata = data_obj.get("metadata") or {}
-        user_id = metadata.get("user_id")
-        plan_id = metadata.get("plan_id")
-        coupon_id = metadata.get("coupon_id")
-        redemption_id = metadata.get("redemption_id")
-
-        if user_id and plan_id:
-            user = User.objects.filter(id=user_id).first()
-            plan = SubscriptionPlan.objects.filter(id=plan_id).first()
-            coupon = DiscountCoupon.objects.filter(id=coupon_id).first() if coupon_id else None
-            redemption = CouponRedemption.objects.filter(id=redemption_id).first() if redemption_id else None
-            if user and plan:
-                amount_total = data_obj.get("amount_total")
-                paid_dec = (Decimal(amount_total) / Decimal("100")) if amount_total is not None else None
-                activate_web_subscription_from_checkout(
-                    user=user,
-                    plan=plan,
-                    coupon=coupon,
-                    redemption=redemption,
-                    stripe_session_id=data_obj.get("id", ""),
-                    stripe_subscription_id=data_obj.get("subscription") or "",
-                    amount_paid=paid_dec,
-                )
+        payment_status = data_obj.get("payment_status")
+        if payment_status in (None, "paid", "no_payment_required"):
+            _activate_from_checkout_session_dict(data_obj)
 
     elif event_type == "invoice.paid":
         stripe_sub_id = _extract_invoice_subscription_id(data_obj)

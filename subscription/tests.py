@@ -597,3 +597,138 @@ class FleetCouponAndEmailTests(TestCase):
         self.assertEqual(str(result["final_price"]), "0.00")
         session_kwargs = mock_client.checkout.Session.create.call_args.kwargs
         self.assertEqual(session_kwargs.get("payment_method_collection"), "if_required")
+
+    def test_discount_amount_label_avoids_scientific_notation(self):
+        from subscription.models import DiscountCoupon
+
+        c100 = DiscountCoupon.objects.create(
+            code="PCT100",
+            discount_type="PERCENTAGE",
+            discount_value=Decimal("100.00"),
+        )
+        c10 = DiscountCoupon.objects.create(
+            code="PCT10",
+            discount_type="PERCENTAGE",
+            discount_value=Decimal("10.00"),
+        )
+        c_frac = DiscountCoupon.objects.create(
+            code="PCT125",
+            discount_type="PERCENTAGE",
+            discount_value=Decimal("12.50"),
+        )
+        c_fixed = DiscountCoupon.objects.create(
+            code="FIX25",
+            discount_type="FIXED_AMOUNT",
+            discount_value=Decimal("25.00"),
+        )
+
+        self.assertEqual(c100.get_discount_amount_label(), "100% off")
+        self.assertEqual(c10.get_discount_amount_label(), "10% off")
+        self.assertEqual(c_frac.get_discount_amount_label(), "12.5% off")
+        self.assertEqual(c_fixed.get_discount_amount_label(), "$25.00 off")
+
+    @override_settings(
+        STRIPE_SECRET_KEY="rk_live_" + "unit_test_key",
+        STRIPE_WEBHOOK_SECRET="whsec_" + "unit_test_secret",
+    )
+    @patch("subscription.services.stripe_service.get_stripe_client")
+    def test_stripe_event_object_webhook_and_live_confirm_are_idempotent(self, mock_get_client):
+        import stripe
+        from account.models import Team
+        from subscription.models import CouponRedemption, DiscountCoupon
+        from subscription.services.stripe_service import create_web_checkout_session, process_stripe_webhook_event
+
+        mock_client = MagicMock()
+        mock_client.Customer.list.return_value = MagicMock(data=[MagicMock(id="cus_live_1")])
+        mock_client.Coupon.create.return_value = MagicMock(id="coup_live_100")
+        mock_client.PromotionCode.create.return_value = MagicMock(id="promo_live_100")
+        mock_client.checkout.Session.create.return_value = MagicMock(
+            id="cs_live_test_100",
+            url="https://checkout.stripe.com/c/pay/cs_live_test_100",
+        )
+        mock_get_client.return_value = mock_client
+
+        buyer = User.objects.create_user(
+            email="teamowner@example.com",
+            password="OwnerPass123!",
+            user_type=UserType.ADMIN,
+        )
+        Team.objects.create(owner=buyer, name="Owner Team", max_members=0, is_active=True)
+
+        coupon = DiscountCoupon.objects.create(
+            code="FREE5TEAM",
+            discount_type="PERCENTAGE",
+            discount_value=Decimal("100.00"),
+            applicable_plan_type="TEAM",
+            is_active=True,
+        )
+        team_plan = SubscriptionPlan.objects.get(product_id="rr_team_5_monthly")
+
+        # TeamPlanView should report inactive when no valid subscription exists yet
+        buyer_client = APIClient()
+        buyer_client.force_authenticate(user=buyer)
+        before_plan = buyer_client.get("/api/v1/team-dashboard/manage/plan/")
+        self.assertEqual(before_plan.status_code, status.HTTP_200_OK)
+        self.assertEqual(before_plan.data["plan_name"], "No active plan")
+        self.assertFalse(before_plan.data["is_active"])
+        self.assertEqual(before_plan.data["max_users_allowed"], 0)
+
+        checkout_res = create_web_checkout_session(user=buyer, plan=team_plan, coupon=coupon)
+        redemption = CouponRedemption.objects.get(id=checkout_res["redemption_id"])
+
+        session_payload = {
+            "id": "cs_live_test_100",
+            "object": "checkout.session",
+            "status": "complete",
+            "payment_status": "paid",
+            "amount_total": 0,
+            "subscription": "sub_live_team_5",
+            "metadata": {
+                "user_id": str(buyer.id),
+                "plan_id": str(team_plan.id),
+                "coupon_id": str(coupon.id),
+                "redemption_id": str(redemption.id),
+            },
+        }
+        stripe_event = stripe.Event.construct_from(
+            {
+                "id": "evt_live_100",
+                "object": "event",
+                "type": "checkout.session.completed",
+                "data": {"object": session_payload},
+            },
+            key=None,
+        )
+        mock_client.Webhook.construct_event.return_value = stripe_event
+        mock_client.checkout.Session.retrieve.return_value = stripe.checkout.Session.construct_from(
+            session_payload,
+            key=None,
+        )
+
+        # 1. Return-URL confirm endpoint activates immediately
+        confirm_res = APIClient().post(
+            "/api/v1/subscription/web-checkout/confirm/",
+            {"session_id": "cs_live_test_100"},
+            format="json",
+        )
+        self.assertEqual(confirm_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(confirm_res.data["data"]["status"], UserSubscriptionStatus.ACTIVE)
+
+        # 2. Subsequent Stripe Event webhook delivery is idempotent and does not raise .get() AttributeError
+        event_type = process_stripe_webhook_event(b"{}", "sig_header")
+        self.assertEqual(event_type, "checkout.session.completed")
+
+        coupon.refresh_from_db()
+        redemption.refresh_from_db()
+        buyer.owned_team.refresh_from_db()
+        self.assertEqual(coupon.times_redeemed, 1)
+        self.assertEqual(redemption.status, CouponRedemption.Status.COMPLETED)
+        self.assertEqual(buyer.owned_team.max_members, 5)
+        self.assertEqual(UserSubscription.objects.filter(user=buyer, status=UserSubscriptionStatus.ACTIVE).count(), 1)
+
+        after_plan = buyer_client.get("/api/v1/team-dashboard/manage/plan/")
+        self.assertEqual(after_plan.status_code, status.HTTP_200_OK)
+        self.assertEqual(after_plan.data["plan_name"], "Up to 5 Drivers")
+        self.assertTrue(after_plan.data["is_active"])
+        self.assertEqual(after_plan.data["max_users_allowed"], 5)
+        self.assertEqual(after_plan.data["slots_remaining"], 5)

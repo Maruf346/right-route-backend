@@ -26,6 +26,7 @@ from subscription.services.google_play import GooglePlayBillingService
 from subscription.services.purchase_service import SubscriptionPurchaseService
 from subscription.services.stripe_service import (
     activate_web_subscription_from_checkout,
+    confirm_web_checkout_session,
     create_web_checkout_session,
     get_or_create_fleet_plan,
     is_stripe_configured,
@@ -1542,6 +1543,26 @@ class WebCheckoutCreateView(APIView):
                     "discount_amount": f"{session_info['discount_amount']:.2f}",
                     "final_price": f"{session_info['final_price']:.2f}",
                 },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+@extend_schema(tags=["Subscriptions - Web Checkout & Coupons"], request=WebCheckoutConfirmTestSerializer)
+class WebCheckoutConfirmView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        serializer = WebCheckoutConfirmTestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        session_id = serializer.validated_data["session_id"]
+
+        subscription = confirm_web_checkout_session(session_id)
+        return Response(
+            {
+                "success": True,
+                "message": "Subscription activated successfully.",
+                "data": UserSubscriptionSerializer(subscription).data,
             },
             status=status.HTTP_200_OK,
         )

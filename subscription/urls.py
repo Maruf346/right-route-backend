@@ -16,6 +16,7 @@ urlpatterns = [
     path("subscription/web-plans/", WebPlansListView.as_view(), name="subscription-web-plans"),
     path("subscription/coupons/validate/", WebCouponValidateView.as_view(), name="subscription-coupon-validate"),
     path("subscription/web-checkout/", WebCheckoutCreateView.as_view(), name="subscription-web-checkout"),
+    path("subscription/web-checkout/confirm/", WebCheckoutConfirmView.as_view(), name="subscription-web-checkout-confirm"),
     path("subscription/web-checkout/confirm-test/", WebCheckoutConfirmTestView.as_view(), name="subscription-web-checkout-confirm-test"),
     path("subscription/stripe/webhook/", StripeWebhookView.as_view(), name="subscription-stripe-webhook"),
 ]
